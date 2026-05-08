@@ -1,0 +1,280 @@
+version: "1"
+name: Promote Detection Rule - Agent-Based
+description: |
+  Agent-native version: the AI verdict is the gate. Pass = auto-promote.
+  Warn or block = halt and escalate via a Kibana case for analyst review.
+  No waitForInput; the case queue is the analyst's review surface.
+enabled: true
+tags:
+  - detection-engineering
+  - dac
+  - agent-fronted
+  - security
+
+consts:
+  source_space: <SOURCE_SPACE>
+  target_space: <TARGET_SPACE>
+  kibana_url: <KIBANA_URL>
+
+triggers:
+  - type: manual
+
+inputs:
+  properties:
+    rule_id:
+      type: string
+      description: Stable rule_id of the detection to promote (NOT the random per-space id)
+    requested_by:
+      type: string
+      description: Analyst who initiated the promotion
+      default: agent
+  required:
+    - rule_id
+
+steps:
+
+  # ─────────────────────────────────────────────────────────────
+  # 1. FETCH from dev space
+  # ─────────────────────────────────────────────────────────────
+  - name: fetch_rule
+    type: kibana.request
+    with:
+      method: GET
+      path: /s/{{ consts.source_space }}/api/detection_engine/rules?rule_id={{ inputs.rule_id }}
+
+  # ─────────────────────────────────────────────────────────────
+  # 2. FIELD-CAPS VALIDATION against destination indices
+  # ─────────────────────────────────────────────────────────────
+  - name: validate_fields
+    type: elasticsearch.request
+    with:
+      method: GET
+      path: "/{{ steps.fetch_rule.output.index | join: ',' }}/_field_caps?fields=*"
+
+  # ─────────────────────────────────────────────────────────────
+  # 3. RULE PREVIEW — destination-side simulation
+  # ─────────────────────────────────────────────────────────────
+  - name: preview_rule
+    type: kibana.request
+    with:
+      method: POST
+      path: /s/{{ consts.target_space }}/api/detection_engine/rules/preview
+      body:
+        type: "{{ steps.fetch_rule.output.type }}"
+        query: "{{ steps.fetch_rule.output.query }}"
+        language: "{{ steps.fetch_rule.output.language }}"
+        index:
+          - "{{ steps.fetch_rule.output.index | first }}"
+        name: "{{ steps.fetch_rule.output.name }}"
+        description: "{{ steps.fetch_rule.output.description }}"
+        severity: "{{ steps.fetch_rule.output.severity }}"
+        risk_score: 47
+        from: "{{ steps.fetch_rule.output.from }}"
+        to: "{{ steps.fetch_rule.output.to }}"
+        interval: "{{ steps.fetch_rule.output.interval }}"
+        invocationCount: 24
+        timeframeEnd: "{{ execution.startedAt | date: '%Y-%m-%dT%H:%M:%S.000Z' }}"
+      headers:
+        Content-Type: application/json
+    timeout: 5m
+
+  # ─────────────────────────────────────────────────────────────
+  # 4. COUNT preview alerts for accurate volume signal
+  # ─────────────────────────────────────────────────────────────
+  - name: count_preview_alerts
+    type: elasticsearch.request
+    with:
+      method: POST
+      path: /.preview.alerts-security.alerts-*/_count
+      body:
+        query:
+          term:
+            kibana.alert.rule.execution.uuid: "{{ steps.preview_rule.output.previewId }}"
+
+  # ─────────────────────────────────────────────────────────────
+  # 5. AI REVIEW — three-way classification
+  # ─────────────────────────────────────────────────────────────
+  - name: ai_review
+    type: ai.classify
+    connector-id: Anthropic-Claude-Haiku-4-5
+    with:
+      input: |
+        You are reviewing a custom SIEM detection rule about to be promoted from a development space to a production space. Classify its production-readiness as `pass`, `warn`, or `block` based on the criteria and evidence below.
+
+        CRITERIA:
+        - `block`: the rule will obviously cause harm in production. Examples: preview engine returned errors, query references fields that don't resolve in destination indices, simulation produced an extreme alert volume (>1000 in 24 invocations), wildcard-only query, references dev-only artifacts.
+        - `warn`: the rule will function but has quality issues worth flagging. Examples: severity/risk_score mismatch (severity=critical with risk_score<70, or severity=low with risk_score>40), missing or empty MITRE threat mapping, no investigation guide on a medium+ severity rule, lookback shorter than interval.
+        - `pass`: rule looks production-ready, no significant concerns.
+
+        RULE:
+        {{ steps.fetch_rule.output | json }}
+
+        DESTINATION-SIDE SIMULATION RESULTS:
+        - Alerts generated in 24 simulated invocations: {{ steps.count_preview_alerts.output.count }}
+        - Preview engine errors/warnings: {{ steps.preview_rule.output.logs | map: 'errors' | json }}
+
+        FIELD VALIDATION:
+        - Indices resolved against destination mappings: {{ steps.validate_fields.output.indices | size }}
+      categories:
+        - pass
+        - warn
+        - block
+      includeRationale: true
+
+  # ─────────────────────────────────────────────────────────────
+  # 6. CREATE REVIEW CASE — audit artifact for every promotion
+  # ─────────────────────────────────────────────────────────────
+  - name: create_review_case
+    type: cases.createCase
+    with:
+      owner: securitySolution
+      title: "Rule Promotion: {{ steps.fetch_rule.output.name }} [{{ execution.id | slice: 0, 8 }}]"
+      severity: medium
+      tags:
+        - dac
+        - promotion-review
+        - "{{ steps.ai_review.output.category }}"
+      description: |
+        ## Promotion Request
+
+        - **Rule:** {{ steps.fetch_rule.output.name }}
+        - **rule_id:** `{{ steps.fetch_rule.output.rule_id }}`
+        - **Type:** {{ steps.fetch_rule.output.type }}
+        - **Severity:** {{ steps.fetch_rule.output.severity }}
+        - **Risk score:** {{ steps.fetch_rule.output.risk_score }}
+        - **Requested by:** {{ inputs.requested_by }}
+        - **Target space:** `{{ consts.target_space }}`
+
+        ---
+
+        ## AI Review
+
+        **Verdict:** `{{ steps.ai_review.output.category }}`
+
+        **Reasoning:**
+
+        {{ steps.ai_review.output.rationale }}
+
+        ---
+
+        ## Simulation Results
+
+        - **Alerts that would fire:** {{ steps.count_preview_alerts.output.count }} (in 24 simulated invocations)
+        - **Preview run ID:** `{{ steps.preview_rule.output.previewId }}`
+        - **Field validation:** {{ steps.validate_fields.output.indices | size }} indices resolved against destination mappings
+
+        ---
+
+        ## Status
+
+        {% if steps.ai_review.output.category == "pass" %}
+        This rule passed AI review and will be auto-promoted to `{{ consts.target_space }}` (disabled). This case will be closed automatically once the promotion completes.
+        {% elsif steps.ai_review.output.category == "warn" %}
+        This rule passed AI review with concerns. The promotion has been **halted pending analyst review**. Options:
+        - Review the AI's reasoning above and assess whether the concerns are blocking.
+        - If acceptable, re-run the manual-trigger workflow with `skip_review: true` to override.
+        - If not acceptable, tune the rule in the dev space and re-run the workflow.
+        - Close this case with notes documenting the decision.
+        {% elsif steps.ai_review.output.category == "block" %}
+        This rule was **blocked** by AI review due to significant concerns. The promotion has been halted. Review the AI's reasoning above carefully — if you believe the block is incorrect, override via the manual-trigger workflow with `skip_review: true`. Otherwise, fix the underlying issues before retrying.
+        {% endif %}
+
+  # ─────────────────────────────────────────────────────────────
+  # 7a. AUTO-PROMOTE on `pass` — push, verify, log, close case
+  # ─────────────────────────────────────────────────────────────
+  - name: auto_promote_pass
+    type: if
+    condition: 'steps.ai_review.output.category: "pass"'
+    steps:
+      - name: push_to_prod
+        type: kibana.request
+        with:
+          method: POST
+          path: /s/{{ consts.target_space }}/api/detection_engine/rules
+          headers:
+            Content-Type: application/json
+          body:
+            rule_id: "{{ steps.fetch_rule.output.rule_id }}"
+            name: "{{ steps.fetch_rule.output.name }}"
+            description: "{{ steps.fetch_rule.output.description }}"
+            type: "{{ steps.fetch_rule.output.type }}"
+            query: "{{ steps.fetch_rule.output.query }}"
+            language: "{{ steps.fetch_rule.output.language }}"
+            index:
+              - "{{ steps.fetch_rule.output.index | first }}"
+            severity: "{{ steps.fetch_rule.output.severity }}"
+            risk_score: 47
+            from: "{{ steps.fetch_rule.output.from }}"
+            to: "{{ steps.fetch_rule.output.to }}"
+            interval: "{{ steps.fetch_rule.output.interval }}"
+            enabled: false
+
+      - name: verify_landed
+        type: kibana.request
+        with:
+          method: GET
+          path: /s/{{ consts.target_space }}/api/detection_engine/rules?rule_id={{ inputs.rule_id }}
+
+      - name: log_auto_promotion
+        type: cases.addComment
+        with:
+          case_id: "{{ steps.create_review_case.output.case.id }}"
+          comment: |
+            **AUTO-PROMOTED**
+
+            - AI verdict: pass
+            - Pushed to: `{{ consts.target_space }}`
+            - Landed as id: `{{ steps.verify_landed.output.id }}`
+            - Status: disabled (awaiting prod owner enable)
+            - Promoted at: {{ execution.startedAt | date: '%Y-%m-%dT%H:%M:%S.000Z' }}
+
+      - name: close_review_case
+        type: cases.updateCase
+        with:
+          case_id: "{{ steps.create_review_case.output.case.id }}"
+          updates:
+            status: closed
+
+  # ─────────────────────────────────────────────────────────────
+  # 7b. ESCALATE on `warn` — keep case open at medium severity
+  # ─────────────────────────────────────────────────────────────
+  - name: escalate_warn
+    type: if
+    condition: 'steps.ai_review.output.category: "warn"'
+    steps:
+      - name: tag_warn_case
+        type: cases.updateCase
+        with:
+          case_id: "{{ steps.create_review_case.output.case.id }}"
+          updates:
+            severity: medium
+
+  # ─────────────────────────────────────────────────────────────
+  # 7c. ESCALATE on `block` — keep case open at high severity
+  # ─────────────────────────────────────────────────────────────
+  - name: escalate_block
+    type: if
+    condition: 'steps.ai_review.output.category: "block"'
+    steps:
+      - name: tag_block_case
+        type: cases.updateCase
+        with:
+          case_id: "{{ steps.create_review_case.output.case.id }}"
+          updates:
+            severity: high
+
+  # ─────────────────────────────────────────────────────────────
+  # 8. STRUCTURED FINAL SUMMARY for the calling agent to parse
+  # ─────────────────────────────────────────────────────────────
+  - name: final_summary
+    type: console
+    with:
+      message: |
+        outcome: {{ steps.ai_review.output.category }}
+        action_taken: {% if steps.ai_review.output.category == "pass" %}auto_promoted{% elsif steps.ai_review.output.category == "warn" %}escalated_warn{% elsif steps.ai_review.output.category == "block" %}escalated_block{% else %}error{% endif %}
+        case_url: {{ consts.kibana_url }}/s/{{ consts.source_space }}/app/security/cases/{{ steps.create_review_case.output.case.id }}
+        case_id: {{ steps.create_review_case.output.case.id }}
+        rule_id: {{ inputs.rule_id }}
+        rule_name: {{ steps.fetch_rule.output.name }}
+        ai_rationale: {{ steps.ai_review.output.rationale }}
+        preview_alert_count: {{ steps.count_preview_alerts.output.count }}

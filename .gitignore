@@ -1,0 +1,14 @@
+.DS_Store
+.env
+.env.local
+.claude/
+*.swp
+*.swo
+.idea/
+.vscode/
+node_modules/
+*.log
+
+# Local-only test files
+test_rules/local/
+*.local.yaml

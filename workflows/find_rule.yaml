@@ -1,0 +1,47 @@
+version: "1"
+name: Find Detection Rule
+description: |
+  Searches for detection rules in the dev space by name fragment.
+  Returns matching rules with their rule_ids and key metadata for
+  disambiguation. Designed to be called from the front-door agent
+  before promote_rule when the user references a rule by name.
+enabled: true
+tags:
+  - detection-engineering
+  - dac
+  - agent-fronted
+
+consts:
+  source_space: default
+
+triggers:
+  - type: manual
+
+inputs:
+  properties:
+    name_query:
+      type: string
+      description: Rule name or fragment to search for (case-insensitive partial match)
+  required:
+    - name_query
+
+steps:
+  - name: search_rules
+    type: kibana.request
+    with:
+      method: GET
+      path: '/s/{{ consts.source_space }}/api/detection_engine/rules/_find?per_page=100&filter=alert.attributes.name:%22{{ inputs.name_query }}%22'
+
+  - name: format_results
+    type: console
+    with:
+      message: |
+        match_count: {{ steps.search_rules.output.total }}
+        matches:
+        {% for rule in steps.search_rules.output.data %}
+        - rule_id: {{ rule.rule_id }}
+          name: {{ rule.name }}
+          type: {{ rule.type }}
+          severity: {{ rule.severity }}
+          enabled: {{ rule.enabled }}
+        {% endfor %}
